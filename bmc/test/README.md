@@ -12,7 +12,7 @@ Instructions on how to execute UTEST.
   ```
 
 - WHEN RUNNING UTEST remember to take advantage of the gtest capabilities.
-  "./build/test/utest --help"
+  "./build/bmc/utest --help"
   - `--gtest_repeat=[COUNT]`
   - `--gtest_shuffle`
   - `--gtest_random_seed=[NUMBER]`
