@@ -16,7 +16,7 @@ configuration.
   "Address": "0x66",
   "Bus": 28,
   "Name": "MB_VR_CPU_VCORE1_PDDIO",
-  "Type": "XDPE1X2XX",
+  "Type": "XDPE1X2XXFirmware",
   "FirmwareInfo": {
     "VendorIANA": "6653",
     "CompatibleHardware": "com.tyan.Hardware.S8030.SPI.Host"
