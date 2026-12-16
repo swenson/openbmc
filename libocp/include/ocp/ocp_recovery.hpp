@@ -3,10 +3,11 @@
 /*
  * ocp_fw_recovery - OCP Security WG "Secure Firmware Recovery" protocol
  * (v1.0), indirect (CMS memory window) image push over a pluggable
- * Transport.
+ * Transport, and the v1.1 FIFO image push.
  *
  * Spec:
  * https://www.opencompute.org/documents/ocp-recovery-document-1p0-final-1-pdf
+ * https://www.opencompute.org/documents/ocp-recovery-document-1p1-final-pdf
  *
  * The protocol layer (Target) only ever deals in command codes and
  * payloads; the interface-specific framing (length field, PEC) belongs
@@ -19,15 +20,16 @@
  *
  * Every fallible operation returns std::expected<..., std::error_code>.
  * Transport failures carry the underlying errno; malformed device
- * responses map to std::errc::protocol_error; a device advertising only
- * the v1.1 INDIRECT_FIFO mechanism maps to std::errc::not_supported;
+ * responses map to std::errc::protocol_error; a device advertising
+ * neither indirect mechanism maps to std::errc::not_supported;
  * exhausted polling (blocking layer only) maps to std::errc::timed_out.
  * Results are returned by value only on success, so no output is ever
  * partially written.
  *
  * The single-transaction primitives never sleep; callers own all polling
- * delays. The blocking convenience layer (Target::writeImage/recover)
- * sleeps internally and must not be used inside an event loop.
+ * delays. The blocking convenience layer (Target::writeImage/
+ * pushImageFifo/recover) sleeps internally and must not be used inside an
+ * event loop.
  */
 
 #pragma once
@@ -37,6 +39,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <system_error>
@@ -59,6 +62,8 @@ enum class Cmd : uint8_t
     indirectStatus = 0x2A,
     indirectData = 0x2B,
     vendor = 0x2C,
+    indirectFifoCtrl = 0x2D,
+    indirectFifoData = 0x2F,
 };
 
 /*
@@ -149,6 +154,9 @@ enum class Activation : uint8_t
  * SMBus block write) */
 inline constexpr size_t chunkSizeMax = 252;
 
+/* Largest INDIRECT_FIFO_DATA payload per write transaction */
+inline constexpr size_t fifoChunkSizeMax = 128;
+
 /* Largest response payload per read transaction (one SMBus block) */
 inline constexpr size_t responseSizeMax = 255;
 
@@ -167,6 +175,7 @@ inline constexpr std::chrono::milliseconds statusPollInterval{1000};
 struct ProtCap
 {
     static constexpr uint16_t capIndirectCtrl = 1U << 5;
+    static constexpr uint16_t capIndirectFifo = 1U << 12;
 
     std::string magic; /* "OCP RECV" */
     uint8_t major;
@@ -181,6 +190,15 @@ struct ProtCap
     [[nodiscard]] bool indirectCtrl() const
     {
         return (caps & capIndirectCtrl) != 0;
+    }
+
+    /* The device takes images through the INDIRECT_FIFO_* registers.
+     * Prefer them over INDIRECT_* when both are advertised: v1.1 requires
+     * the indirectCtrl() bit of every device that accepts pushed images,
+     * including those that implement only the FIFO. */
+    [[nodiscard]] bool indirectFifo() const
+    {
+        return (caps & capIndirectFifo) != 0;
     }
 };
 
@@ -320,6 +338,17 @@ class Target
     [[nodiscard]] std::expected<size_t, std::error_code> readIndirectData(
         std::span<uint8_t> buf);
 
+    /* Select a FIFO CMS, reset its indices and announce the size of the
+     * image in bytes, which the device receives rounded up to 4. */
+    [[nodiscard]] std::expected<void, std::error_code> indirectFifoCtrl(
+        uint8_t window, uint64_t imageSize);
+
+    /* Append up to fifoChunkSizeMax bytes to the selected FIFO. Every write
+     * of an image but the last must be a power of two long. A device with a
+     * full FIFO NACKs the write without storing it. */
+    [[nodiscard]] std::expected<void, std::error_code> writeIndirectFifoData(
+        std::span<const uint8_t> data);
+
     /* Blocking convenience layer (sleeps with std::this_thread; for tests
      * and standalone tooling, NOT for use inside an event loop) */
 
@@ -330,8 +359,18 @@ class Target
     [[nodiscard]] std::expected<void, std::error_code> writeImage(
         std::span<const uint8_t> image, const ProgressFn& progress = {});
 
+    /* Push one image of a recovery through the FIFO and activate it: wait
+     * until the device asks for image imageIndex (0-15), write the image,
+     * wait until the device has all of it, activate. The device may still be
+     * processing the image on return. After an error the FIFO may hold part
+     * of the image; start over with image 0 after a device reset. */
+    [[nodiscard]] std::expected<void, std::error_code> pushImageFifo(
+        uint8_t imageIndex, std::span<const uint8_t> image,
+        const ProgressFn& progress = {});
+
     /* Full recovery sequence: PROT_CAP check -> force recovery mode
-     * if needed -> stage image -> activate -> poll for success. */
+     * if needed -> stage image -> activate -> poll for success. For devices
+     * that need a single image. */
     [[nodiscard]] std::expected<void, std::error_code> recover(
         std::span<const uint8_t> image, const ProgressFn& progress = {});
 
@@ -345,6 +384,17 @@ class Target
         Cmd cmd, std::span<uint8_t> resp, size_t minLen = 1);
 
     [[nodiscard]] std::expected<void, std::error_code> waitWriteAck();
+
+    [[nodiscard]] std::expected<void, std::error_code> writeFifoChunk(
+        std::span<const uint8_t> chunk);
+
+    [[nodiscard]] std::expected<void, std::error_code> waitDeviceStatus(
+        DeviceStatus want);
+
+    /* Any image index will do unless one is given. Fails early when the
+     * device reports a recovery failure. */
+    [[nodiscard]] std::expected<void, std::error_code> waitRecoveryStatus(
+        RecoveryStatus want, std::optional<uint8_t> imageIndex = {});
 
     Transport& transport;
     size_t chunkSize;

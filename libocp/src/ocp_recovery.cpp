@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <limits>
 #include <thread>
 #include <utility>
 
@@ -256,6 +258,38 @@ std::expected<size_t, std::error_code> Target::readIndirectData(
     return *len;
 }
 
+std::expected<void, std::error_code> Target::indirectFifoCtrl(
+    uint8_t window, uint64_t imageSize)
+{
+    const uint64_t units = imageSize / 4 + (imageSize % 4 != 0 ? 1 : 0);
+    if (units > std::numeric_limits<uint32_t>::max())
+    {
+        return failure(std::errc::invalid_argument);
+    }
+
+    const std::array<uint8_t, 6> payload = {
+        window,
+        0x01, /* reset the write and read indices */
+        static_cast<uint8_t>(units & 0xFF),
+        static_cast<uint8_t>((units >> 8) & 0xFF),
+        static_cast<uint8_t>((units >> 16) & 0xFF),
+        static_cast<uint8_t>((units >> 24) & 0xFF),
+    };
+
+    return command(Cmd::indirectFifoCtrl, payload);
+}
+
+std::expected<void, std::error_code> Target::writeIndirectFifoData(
+    std::span<const uint8_t> data)
+{
+    if (data.empty() || data.size() > fifoChunkSizeMax)
+    {
+        return failure(std::errc::invalid_argument);
+    }
+
+    return command(Cmd::indirectFifoData, data);
+}
+
 /* Blocking convenience layer */
 
 std::expected<void, std::error_code> Target::waitWriteAck()
@@ -321,6 +355,119 @@ std::expected<void, std::error_code> Target::writeImage(
     return {};
 }
 
+std::expected<void, std::error_code> Target::writeFifoChunk(
+    std::span<const uint8_t> chunk)
+{
+    for (unsigned int poll = 0; poll < ackPollRetries; poll++)
+    {
+        /* Only a NACK guarantees that the device did not store the chunk. */
+        if (auto written = writeIndirectFifoData(chunk);
+            written || written.error() != std::errc::no_such_device_or_address)
+        {
+            return written;
+        }
+        std::this_thread::sleep_for(ackPollInterval);
+    }
+
+    return failure(std::errc::timed_out);
+}
+
+std::expected<void, std::error_code> Target::waitDeviceStatus(DeviceStatus want)
+{
+    for (unsigned int poll = 0; poll < statusPollRetries; poll++)
+    {
+        if (const auto status = getDeviceStatus();
+            status && status->status == want)
+        {
+            return {};
+        }
+        std::this_thread::sleep_for(statusPollInterval);
+    }
+
+    return failure(std::errc::timed_out);
+}
+
+std::expected<void, std::error_code> Target::waitRecoveryStatus(
+    RecoveryStatus want, std::optional<uint8_t> imageIndex)
+{
+    for (unsigned int poll = 0; poll < statusPollRetries; poll++)
+    {
+        if (const auto rec = getRecoveryStatus(); rec)
+        {
+            if (rec->status == want &&
+                rec->imageIndex == imageIndex.value_or(rec->imageIndex))
+            {
+                return {};
+            }
+            if (rec->status >= RecoveryStatus::failed)
+            {
+                return failure(std::errc::io_error);
+            }
+        }
+        std::this_thread::sleep_for(statusPollInterval);
+    }
+
+    return failure(std::errc::timed_out);
+}
+
+std::expected<void, std::error_code> Target::pushImageFifo(
+    uint8_t imageIndex, std::span<const uint8_t> image,
+    const ProgressFn& progress)
+{
+    if (imageIndex > 0x0F || image.empty() || chunkSize == 0)
+    {
+        return failure(std::errc::invalid_argument);
+    }
+
+    /* The status alone is ambiguous: a device keeps awaiting the previous
+     * image until it notices the activation. */
+    if (auto waited =
+            waitRecoveryStatus(RecoveryStatus::awaitingImage, imageIndex);
+        !waited)
+    {
+        return waited;
+    }
+
+    if (auto ctrl =
+            recoveryCtrl(cms, ImageSelection::fromCms, Activation::none);
+        !ctrl)
+    {
+        return ctrl;
+    }
+
+    if (auto ctrl = indirectFifoCtrl(cms, image.size()); !ctrl)
+    {
+        return ctrl;
+    }
+
+    const size_t fifoChunk =
+        std::bit_floor(std::min(chunkSize, fifoChunkSizeMax));
+    for (size_t offset = 0; offset < image.size();)
+    {
+        const auto chunk =
+            image.subspan(offset, std::min(fifoChunk, image.size() - offset));
+
+        if (auto written = writeFifoChunk(chunk); !written)
+        {
+            return written;
+        }
+
+        offset += chunk.size();
+
+        if (progress)
+        {
+            progress(offset, image.size());
+        }
+    }
+
+    if (auto waited = waitDeviceStatus(DeviceStatus::recoveryPending); !waited)
+    {
+        return waited;
+    }
+
+    return recoveryCtrl(cms, ImageSelection::fromCms, Activation::activate);
+}
+
 std::expected<void, std::error_code> Target::recover(
     std::span<const uint8_t> image, const ProgressFn& progress)
 {
@@ -334,7 +481,7 @@ std::expected<void, std::error_code> Target::recover(
     {
         return std::unexpected(cap.error());
     }
-    if (!cap->indirectCtrl())
+    if (!cap->indirectFifo() && !cap->indirectCtrl())
     {
         return failure(std::errc::not_supported);
     }
@@ -368,6 +515,15 @@ std::expected<void, std::error_code> Target::recover(
         }
     }
 
+    if (cap->indirectFifo())
+    {
+        if (auto pushed = pushImageFifo(0, image, progress); !pushed)
+        {
+            return pushed;
+        }
+        return waitRecoveryStatus(RecoveryStatus::success);
+    }
+
     if (auto ctrl =
             recoveryCtrl(cms, ImageSelection::fromCms, Activation::none);
         !ctrl)
@@ -392,23 +548,7 @@ std::expected<void, std::error_code> Target::recover(
         return ctrl;
     }
 
-    for (unsigned int poll = 0; poll < statusPollRetries; poll++)
-    {
-        if (const auto rec = getRecoveryStatus(); rec)
-        {
-            if (rec->status == RecoveryStatus::success)
-            {
-                return {};
-            }
-            if (rec->status >= RecoveryStatus::failed)
-            {
-                return failure(std::errc::io_error);
-            }
-        }
-        std::this_thread::sleep_for(statusPollInterval);
-    }
-
-    return failure(std::errc::timed_out);
+    return waitRecoveryStatus(RecoveryStatus::success);
 }
 
 } // namespace ocp::recovery

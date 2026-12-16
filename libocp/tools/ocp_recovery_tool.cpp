@@ -15,10 +15,12 @@
 
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -355,12 +357,16 @@ int cmdPerformRecovery(Target& target, uint8_t cms,
         return rc;
     }
 
-    // Stage each image in its own CMS and activate once: activating
-    // leaves the awaiting-image state, so later images would be rejected.
+    // A FIFO takes one image at a time: each is activated before the device
+    // asks for the next one. Otherwise, stage each image in its own CMS and
+    // activate once: activating leaves the awaiting-image state, so later
+    // images would be rejected.
+    const auto cap = target.getProtCap();
+    const bool useFifo = cap && cap->indirectFifo();
     for (size_t index = 0; index < images.size(); index++)
     {
         const auto& path = images[index];
-        const auto window = static_cast<uint8_t>(cms + index);
+        const auto window = static_cast<uint8_t>(useFifo ? cms : cms + index);
         unsigned int lastPct = 100; // force first progress line
         std::vector<uint8_t> image;
 
@@ -373,15 +379,24 @@ int cmdPerformRecovery(Target& target, uint8_t cms,
                                  index + 1, images.size(), path, image.size(),
                                  window);
 
-        auto result = target.recoveryCtrl(window, ImageSelection::fromCms,
-                                          Activation::none);
-        if (result)
+        std::expected<void, std::error_code> result;
+        if (useFifo)
         {
-            result = target.indirectCtrl(window, 0);
+            result = target.pushImageFifo(static_cast<uint8_t>(index), image,
+                                          makeProgress(lastPct));
         }
-        if (result)
+        else
         {
-            result = target.writeImage(image, makeProgress(lastPct));
+            result = target.recoveryCtrl(window, ImageSelection::fromCms,
+                                         Activation::none);
+            if (result)
+            {
+                result = target.indirectCtrl(window, 0);
+            }
+            if (result)
+            {
+                result = target.writeImage(image, makeProgress(lastPct));
+            }
         }
 
         if (!result)
@@ -392,13 +407,16 @@ int cmdPerformRecovery(Target& target, uint8_t cms,
         }
     }
 
-    if (const auto activated = target.recoveryCtrl(cms, ImageSelection::fromCms,
-                                                   Activation::activate);
-        !activated)
+    if (!useFifo)
     {
-        std::cerr << std::format("recovery image activation failed: {}\n",
-                                 activated.error().message());
-        return failure;
+        if (const auto activated = target.recoveryCtrl(
+                cms, ImageSelection::fromCms, Activation::activate);
+            !activated)
+        {
+            std::cerr << std::format("recovery image activation failed: {}\n",
+                                     activated.error().message());
+            return failure;
+        }
     }
 
     for (unsigned int poll = 0; poll < statusPollRetries; poll++)
@@ -521,7 +539,8 @@ int main(int argc, char** argv)
     performRecovery
         ->add_option("-i,--image", images,
                      "Recovery image(s), staged in successive CMS from -c, "
-                     "then activated once")
+                     "then activated once; a FIFO device takes them all "
+                     "through CMS -c, activated one by one")
         ->required();
     auto* getCmsLogs =
         app.add_subcommand("GetCMSLogs", "Retrieve CMS logs to a file");
