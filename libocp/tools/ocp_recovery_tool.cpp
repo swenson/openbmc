@@ -10,6 +10,8 @@
  * same protocol without any D-Bus involvement.
  */
 
+#include "emulator_transport.hpp"
+
 #include <CLI/CLI.hpp>
 #include <ocp/ocp_recovery.hpp>
 
@@ -19,6 +21,7 @@
 #include <format>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -511,15 +514,21 @@ int main(int argc, char** argv)
 
     uint16_t bus = 0;
     uint8_t address = 0;
+    uint16_t emulatorPort = 0;
     uint8_t cms = cmsDefault;
     size_t chunk = chunkSizeMax;
     uint8_t window = 2;
     std::string outfile;
     std::vector<std::string> images;
 
-    app.add_option("-b,--bus", bus, "I2C bus number")->required();
-    app.add_option("-s,--slave", address, "7-bit device address (e.g. 0x69)")
-        ->required();
+    auto* busOpt = app.add_option("-b,--bus", bus, "I2C bus number");
+    auto* addressOpt = app.add_option("-s,--slave", address,
+                                      "7-bit device address (e.g. 0x69)");
+    auto* emulatorOpt =
+        app.add_option("--emulator-port", emulatorPort,
+                       "I3C socket port of a Caliptra MCU emulator on this "
+                       "host, to use instead of -b and -s")
+            ->excludes(busOpt, addressOpt);
     app.add_option("-c,--cms", cms, "Component memory space index (default 0)");
     app.add_option("-k,--chunk", chunk,
                    std::format("Block write payload size, 1-{} (default {})",
@@ -553,11 +562,32 @@ int main(int argc, char** argv)
 
     CLI11_PARSE(app, argc, argv);
 
-    auto transport = ocp::recovery::I2CTransport::open(bus, address);
-    if (!transport)
+    std::unique_ptr<Transport> transport;
+    if (emulatorOpt->count() > 0)
     {
-        std::cerr << std::format("cannot open i2c bus {}: {}\n", bus,
-                                 transport.error().message());
+        auto emulator = EmulatorTransport::open(emulatorPort);
+        if (!emulator)
+        {
+            std::cerr << std::format("cannot connect to port {}: {}\n",
+                                     emulatorPort, emulator.error().message());
+            return failure;
+        }
+        transport = std::move(*emulator);
+    }
+    else if (busOpt->count() > 0 && addressOpt->count() > 0)
+    {
+        auto i2c = I2CTransport::open(bus, address);
+        if (!i2c)
+        {
+            std::cerr << std::format("cannot open i2c bus {}: {}\n", bus,
+                                     i2c.error().message());
+            return failure;
+        }
+        transport = std::make_unique<I2CTransport>(std::move(*i2c));
+    }
+    else
+    {
+        std::cerr << "-b and -s, or --emulator-port, are required\n";
         return failure;
     }
 
