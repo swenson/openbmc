@@ -63,6 +63,7 @@ enum class Cmd : uint8_t
     indirectData = 0x2B,
     vendor = 0x2C,
     indirectFifoCtrl = 0x2D,
+    indirectFifoStatus = 0x2E,
     indirectFifoData = 0x2F,
 };
 
@@ -169,6 +170,10 @@ inline constexpr uint8_t cmsDefault = 0;
  * only costs time when the device is actually busy. */
 inline constexpr unsigned int ackPollRetries = 15;
 inline constexpr std::chrono::milliseconds ackPollInterval{1000};
+/* Largest FIFO that pushImageFifo() accepts */
+inline constexpr size_t fifoSizeMax = 64 * 1024;
+inline constexpr std::chrono::seconds fifoSpaceTimeout{15};
+inline constexpr std::chrono::milliseconds fifoPollInterval{1};
 inline constexpr unsigned int statusPollRetries = 30;
 inline constexpr std::chrono::milliseconds statusPollInterval{1000};
 
@@ -229,6 +234,23 @@ struct IndirectStatusInfo
     {
         return uint64_t{sizeUnits} * 4;
     }
+};
+
+struct FifoStatusInfo
+{
+    bool empty;
+    bool full;
+    uint32_t writeIndex; /* indices and size in 4-byte units */
+    uint32_t readIndex;
+    uint32_t sizeUnits;
+
+    [[nodiscard]] uint64_t sizeBytes() const
+    {
+        return uint64_t{sizeUnits} * 4;
+    }
+
+    /* Bytes that can be written without overflowing the FIFO. */
+    [[nodiscard]] uint64_t freeBytes() const;
 };
 
 /* One physical interface to a recovery-capable device. The protocol
@@ -343,9 +365,13 @@ class Target
     [[nodiscard]] std::expected<void, std::error_code> indirectFifoCtrl(
         uint8_t window, uint64_t imageSize);
 
+    [[nodiscard]] std::expected<FifoStatusInfo, std::error_code>
+        indirectFifoStatus();
+
     /* Append up to fifoChunkSizeMax bytes to the selected FIFO. Every write
-     * of an image but the last must be a power of two long. A device with a
-     * full FIFO NACKs the write without storing it. */
+     * of an image but the last must be a power of two long. When the FIFO is
+     * full, some devices NACK the write without storing it, and others accept
+     * it and drop the data: check indirectFifoStatus() first. */
     [[nodiscard]] std::expected<void, std::error_code> writeIndirectFifoData(
         std::span<const uint8_t> data);
 
@@ -361,8 +387,9 @@ class Target
 
     /* Push one image of a recovery through the FIFO and activate it: wait
      * until the device asks for image imageIndex (0-15), write the image,
-     * wait until the device has all of it, activate. The device may still be
-     * processing the image on return. After an error the FIFO may hold part
+     * padded with zeros to a multiple of the FIFO size, wait until the device
+     * has all of it, activate. The device may still be processing the image
+     * on return. After an error the FIFO may hold part
      * of the image; start over with image 0 after a device reset. */
     [[nodiscard]] std::expected<void, std::error_code> pushImageFifo(
         uint8_t imageIndex, std::span<const uint8_t> image,
@@ -385,6 +412,7 @@ class Target
 
     [[nodiscard]] std::expected<void, std::error_code> waitWriteAck();
 
+    /* Waits until the FIFO has space for the chunk. */
     [[nodiscard]] std::expected<void, std::error_code> writeFifoChunk(
         std::span<const uint8_t> chunk);
 

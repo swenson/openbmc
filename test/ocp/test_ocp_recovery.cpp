@@ -441,6 +441,16 @@ std::vector<uint8_t> awaitingImageResponse(uint8_t index)
     return {2, static_cast<uint8_t>((index << 4) | 0x01), 0x00};
 }
 
+/* INDIRECT_FIFO_STATUS of a 64-dword FIFO */
+std::vector<uint8_t> fifoStatusResponse(uint8_t flags, uint8_t writeIndex,
+                                        uint8_t readIndex)
+{
+    return {20, flags, 0,  0, 0, writeIndex, 0,  0, 0, readIndex, 0,
+            0,  0,     64, 0, 0, 0,          64, 0, 0, 0};
+}
+
+const std::vector<uint8_t> emptyFifo = fifoStatusResponse(0x01, 0, 0);
+
 std::vector<size_t> fifoChunkSizes(const MockTransport& mock)
 {
     std::vector<size_t> sizes;
@@ -486,22 +496,70 @@ TEST_F(OCPRecoveryTest, RecoverPrefersFifo)
         awaitingImageResponse(0));
     mock.staticResponses[cmd(Cmd::recoveryStatus)] =
         recoveryStatusResponse(RecoveryStatus::success);
+    mock.staticResponses[cmd(Cmd::indirectFifoStatus)] = emptyFifo;
 
-    const std::vector<uint8_t> image(300, 0x5A);
+    const std::vector<uint8_t> image(200, 0x5A);
     ASSERT_TRUE(target.recover(image).has_value());
 
     const std::vector<uint8_t> expectedSequence{
-        cmd(Cmd::protCap),          cmd(Cmd::deviceStatus),
-        cmd(Cmd::recoveryStatus),   cmd(Cmd::recoveryCtrl),
-        cmd(Cmd::indirectFifoCtrl), cmd(Cmd::indirectFifoData),
-        cmd(Cmd::indirectFifoData), cmd(Cmd::indirectFifoData),
-        cmd(Cmd::deviceStatus),     cmd(Cmd::recoveryCtrl),
+        cmd(Cmd::protCap),
+        cmd(Cmd::deviceStatus),
+        cmd(Cmd::recoveryStatus),
+        cmd(Cmd::recoveryCtrl),
+        cmd(Cmd::indirectFifoStatus),
+        cmd(Cmd::indirectFifoCtrl),
+        cmd(Cmd::indirectFifoStatus),
+        cmd(Cmd::indirectFifoData),
+        cmd(Cmd::indirectFifoStatus),
+        cmd(Cmd::indirectFifoData),
+        cmd(Cmd::deviceStatus),
+        cmd(Cmd::recoveryCtrl),
         cmd(Cmd::recoveryStatus),
     };
-    EXPECT_EQ(mock.commandSequence(), expectedSequence);
+    ASSERT_EQ(mock.commandSequence(), expectedSequence);
 
-    const std::vector<size_t> expectedChunks{128, 128, 44};
+    /* The image is padded to the 256 bytes of the FIFO. */
+    const std::vector<uint8_t> expectedCtrl{0x2D, 0x06, 0x00, 0x01,
+                                            64,   0x00, 0x00, 0x00};
+    EXPECT_EQ(mock.writes[5], expectedCtrl);
+    const std::vector<size_t> expectedChunks{128, 128};
     EXPECT_EQ(fifoChunkSizes(mock), expectedChunks);
+    EXPECT_EQ(mock.writes[9].back(), 0x00);
+}
+
+TEST_F(OCPRecoveryTest, FifoFreeBytes)
+{
+    const auto freeBytes = [this](uint8_t flags, uint8_t write, uint8_t read) {
+        mock.staticResponses[cmd(Cmd::indirectFifoStatus)] =
+            fifoStatusResponse(flags, write, read);
+        return target.indirectFifoStatus()->freeBytes();
+    };
+    EXPECT_EQ(freeBytes(0x01, 7, 7), 256U);
+    EXPECT_EQ(freeBytes(0x02, 7, 7), 0U);
+    EXPECT_EQ(freeBytes(0x00, 32, 0), 128U);
+    EXPECT_EQ(freeBytes(0x00, 4, 60), 224U);
+    EXPECT_EQ(freeBytes(0x00, 200, 0), 0U);
+}
+
+TEST_F(OCPRecoveryTest, PushImageFifoWaitsForSpace)
+{
+    mock.staticResponses[cmd(Cmd::recoveryStatus)] = awaitingImageResponse(0);
+    mock.staticResponses[cmd(Cmd::deviceStatus)] =
+        deviceStatusResponse(DeviceStatus::recoveryPending);
+    /* size, first chunk, full twice, one dword too little, second chunk */
+    mock.queuedResponses[cmd(Cmd::indirectFifoStatus)] = {
+        emptyFifo,
+        emptyFifo,
+        fifoStatusResponse(0x02, 32, 32),
+        fifoStatusResponse(0x02, 32, 32),
+        fifoStatusResponse(0x00, 33, 0),
+        fifoStatusResponse(0x00, 32, 0),
+    };
+
+    const std::vector<uint8_t> image(256, 0x77);
+    ASSERT_TRUE(target.pushImageFifo(0, image).has_value());
+    EXPECT_EQ(fifoChunkSizes(mock), (std::vector<size_t>{128, 128}));
+    EXPECT_TRUE(mock.queuedResponses[cmd(Cmd::indirectFifoStatus)].empty());
 }
 
 TEST_F(OCPRecoveryTest, PushImageFifoWaitsForItsImageIndex)
@@ -513,9 +571,11 @@ TEST_F(OCPRecoveryTest, PushImageFifoWaitsForItsImageIndex)
     mock.staticResponses[cmd(Cmd::deviceStatus)] =
         deviceStatusResponse(DeviceStatus::recoveryPending);
 
+    mock.staticResponses[cmd(Cmd::indirectFifoStatus)] = emptyFifo;
+
     /* chunks are rounded down to a power of two */
     Target narrow(mock, 100);
-    const std::vector<uint8_t> image(70, 0x11);
+    const std::vector<uint8_t> image(256, 0x11);
     ASSERT_TRUE(narrow.pushImageFifo(1, image).has_value());
 
     const std::vector<uint8_t> expectedStart{
@@ -525,7 +585,7 @@ TEST_F(OCPRecoveryTest, PushImageFifoWaitsForItsImageIndex)
     sequence.resize(expectedStart.size());
     EXPECT_EQ(sequence, expectedStart);
 
-    const std::vector<size_t> expectedChunks{64, 6};
+    const std::vector<size_t> expectedChunks{64, 64, 64, 64};
     EXPECT_EQ(fifoChunkSizes(mock), expectedChunks);
 }
 
@@ -538,6 +598,7 @@ struct FailOnceTransport : MockTransport
         staticResponses[cmd(Cmd::recoveryStatus)] = awaitingImageResponse(0);
         staticResponses[cmd(Cmd::deviceStatus)] =
             deviceStatusResponse(DeviceStatus::recoveryPending);
+        staticResponses[cmd(Cmd::indirectFifoStatus)] = emptyFifo;
     }
 
     std::error_code write(Cmd command,
@@ -555,11 +616,11 @@ struct FailOnceTransport : MockTransport
 
 TEST(OCPRecoveryFifoTest, ResendsOnlyNackedChunks)
 {
-    const std::vector<uint8_t> image(16, 0xA5);
+    const std::vector<uint8_t> image(256, 0xA5);
 
     FailOnceTransport nack{std::errc::no_such_device_or_address};
     ASSERT_TRUE(Target{nack}.pushImageFifo(0, image).has_value());
-    EXPECT_EQ(fifoChunkSizes(nack), std::vector<size_t>{16});
+    EXPECT_EQ(fifoChunkSizes(nack), (std::vector<size_t>{128, 128}));
 
     /* The device may have stored the chunk. */
     FailOnceTransport timeout{std::errc::timed_out};

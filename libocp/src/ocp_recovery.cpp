@@ -17,6 +17,7 @@ constexpr size_t respLenProtCap = 15;
 constexpr size_t respLenDeviceStatus = 24;
 constexpr size_t respLenRecoveryStatus = 2;
 constexpr size_t respLenIndirectStatus = 6;
+constexpr size_t respLenIndirectFifoStatus = 20;
 
 constexpr uint8_t indirectStatusAckMask = 0x04;
 
@@ -279,6 +280,42 @@ std::expected<void, std::error_code> Target::indirectFifoCtrl(
     return command(Cmd::indirectFifoCtrl, payload);
 }
 
+uint64_t FifoStatusInfo::freeBytes() const
+{
+    if (empty)
+    {
+        return sizeBytes();
+    }
+    if (full || writeIndex >= sizeUnits || readIndex >= sizeUnits)
+    {
+        return 0;
+    }
+    const uint64_t used =
+        (uint64_t{writeIndex} + sizeUnits - readIndex) % sizeUnits;
+    return sizeBytes() - used * 4;
+}
+
+std::expected<FifoStatusInfo, std::error_code> Target::indirectFifoStatus()
+{
+    std::array<uint8_t, respLenIndirectFifoStatus> resp{};
+
+    if (const auto len =
+            commandRead(Cmd::indirectFifoStatus, resp, resp.size());
+        !len)
+    {
+        return std::unexpected(len.error());
+    }
+
+    const std::span<const uint8_t> fields(resp);
+    return FifoStatusInfo{
+        .empty = (resp[0] & 0x01) != 0,
+        .full = (resp[0] & 0x02) != 0,
+        .writeIndex = getLe32(fields.subspan(4)),
+        .readIndex = getLe32(fields.subspan(8)),
+        .sizeUnits = getLe32(fields.subspan(12)),
+    };
+}
+
 std::expected<void, std::error_code> Target::writeIndirectFifoData(
     std::span<const uint8_t> data)
 {
@@ -358,15 +395,26 @@ std::expected<void, std::error_code> Target::writeImage(
 std::expected<void, std::error_code> Target::writeFifoChunk(
     std::span<const uint8_t> chunk)
 {
-    for (unsigned int poll = 0; poll < ackPollRetries; poll++)
+    const auto deadline = std::chrono::steady_clock::now() + fifoSpaceTimeout;
+    while (std::chrono::steady_clock::now() < deadline)
     {
-        /* Only a NACK guarantees that the device did not store the chunk. */
-        if (auto written = writeIndirectFifoData(chunk);
-            written || written.error() != std::errc::no_such_device_or_address)
+        const auto status = indirectFifoStatus();
+        if (!status)
         {
-            return written;
+            return std::unexpected(status.error());
         }
-        std::this_thread::sleep_for(ackPollInterval);
+        if (status->freeBytes() >= chunk.size())
+        {
+            /* Only a NACK guarantees that the device did not store the
+             * chunk. */
+            if (auto written = writeIndirectFifoData(chunk);
+                written ||
+                written.error() != std::errc::no_such_device_or_address)
+            {
+                return written;
+            }
+        }
+        std::this_thread::sleep_for(fifoPollInterval);
     }
 
     return failure(std::errc::timed_out);
@@ -435,17 +483,34 @@ std::expected<void, std::error_code> Target::pushImageFifo(
         return ctrl;
     }
 
-    if (auto ctrl = indirectFifoCtrl(cms, image.size()); !ctrl)
+    const auto fifo = indirectFifoStatus();
+    if (!fifo)
+    {
+        return std::unexpected(fifo.error());
+    }
+
+    if (fifo->sizeBytes() == 0 || fifo->sizeBytes() > fifoSizeMax)
+    {
+        return failure(std::errc::protocol_error);
+    }
+    const auto fifoSize = static_cast<size_t>(fifo->sizeBytes());
+
+    /* Until the activation, which follows the last byte, Caliptra's I3C core
+     * signals its firmware only when the FIFO is full. */
+    std::vector<uint8_t> padded(image.begin(), image.end());
+    padded.resize((image.size() + fifoSize - 1) / fifoSize * fifoSize);
+
+    if (auto ctrl = indirectFifoCtrl(cms, padded.size()); !ctrl)
     {
         return ctrl;
     }
 
     const size_t fifoChunk =
-        std::bit_floor(std::min(chunkSize, fifoChunkSizeMax));
-    for (size_t offset = 0; offset < image.size();)
+        std::bit_floor(std::min({chunkSize, fifoChunkSizeMax, fifoSize}));
+    for (size_t offset = 0; offset < padded.size();)
     {
-        const auto chunk =
-            image.subspan(offset, std::min(fifoChunk, image.size() - offset));
+        const auto chunk = std::span(padded).subspan(
+            offset, std::min(fifoChunk, padded.size() - offset));
 
         if (auto written = writeFifoChunk(chunk); !written)
         {
@@ -456,7 +521,7 @@ std::expected<void, std::error_code> Target::pushImageFifo(
 
         if (progress)
         {
-            progress(offset, image.size());
+            progress(offset, padded.size());
         }
     }
 
