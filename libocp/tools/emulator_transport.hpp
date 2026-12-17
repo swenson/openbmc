@@ -23,7 +23,7 @@
 namespace ocp::recovery
 {
 
-/* I3C framing over the I3C TCP socket of the Caliptra MCU emulator:
+/* I3C framing over the I3C TCP socket of the Caliptra MCU emulator and FPGA:
  *   write: [command, length (2 bytes), payload ..., PEC]
  *   read : [command, PEC] write, then a private read of
  *          [length (2 bytes), payload ..., PEC]
@@ -31,17 +31,22 @@ namespace ocp::recovery
 class EmulatorTransport final : public Transport
 {
   public:
-    /* Connects to the emulator on this host. */
+    /* The recovery target of the emulator. */
+    static constexpr uint8_t emulatorAddress = 0x09;
+
+    /* Connects to a port on this host. address is the 7-bit address of the
+     * recovery target. */
     [[nodiscard]] static std::expected<std::unique_ptr<EmulatorTransport>,
                                        std::error_code>
-        open(uint16_t port)
+        open(uint16_t port, uint8_t address)
     {
         const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd < 0)
         {
             return std::unexpected(lastError());
         }
-        std::unique_ptr<EmulatorTransport> transport(new EmulatorTransport(fd));
+        std::unique_ptr<EmulatorTransport> transport(
+            new EmulatorTransport(fd, address));
 
         const int on = 1;
         const timeval timeout{.tv_sec = 20, .tv_usec = 0};
@@ -112,10 +117,7 @@ class EmulatorTransport final : public Transport
     }
 
   private:
-    /* The emulated recovery target. */
-    static constexpr uint8_t address = 0x09;
-
-    explicit EmulatorTransport(int fd) : fd(fd) {}
+    EmulatorTransport(int fd, uint8_t address) : fd(fd), address(address) {}
 
     [[nodiscard]] static std::error_code lastError()
     {
@@ -232,6 +234,7 @@ class EmulatorTransport final : public Transport
     }
 
     int fd;
+    uint8_t address;
 };
 
 } // namespace ocp::recovery

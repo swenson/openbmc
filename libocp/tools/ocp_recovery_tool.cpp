@@ -526,9 +526,10 @@ int main(int argc, char** argv)
                                       "7-bit device address (e.g. 0x69)");
     auto* emulatorOpt =
         app.add_option("--emulator-port", emulatorPort,
-                       "I3C socket port of a Caliptra MCU emulator on this "
-                       "host, to use instead of -b and -s")
-            ->excludes(busOpt, addressOpt);
+                       "Port on this host of the I3C socket of a Caliptra MCU "
+                       "emulator or FPGA, to use instead of -b (default -s: "
+                       "the emulator's 0x09)")
+            ->excludes(busOpt);
     app.add_option("-c,--cms", cms, "Component memory space index (default 0)");
     app.add_option("-k,--chunk", chunk,
                    std::format("Block write payload size, 1-{} (default {})",
@@ -565,7 +566,10 @@ int main(int argc, char** argv)
     std::unique_ptr<Transport> transport;
     if (emulatorOpt->count() > 0)
     {
-        auto emulator = EmulatorTransport::open(emulatorPort);
+        auto emulator = EmulatorTransport::open(
+            emulatorPort, addressOpt->count() > 0
+                              ? address
+                              : EmulatorTransport::emulatorAddress);
         if (!emulator)
         {
             std::cerr << std::format("cannot connect to port {}: {}\n",
