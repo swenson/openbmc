@@ -392,32 +392,43 @@ std::expected<void, std::error_code> Target::writeImage(
     return {};
 }
 
+std::expected<FifoStatusInfo, std::error_code> Target::waitFifoSpace(
+    uint64_t bytes, std::chrono::steady_clock::time_point deadline)
+{
+    auto error = std::make_error_code(std::errc::timed_out);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        const auto status = indirectFifoStatus();
+        if (status && status->freeBytes() >= bytes)
+        {
+            return status;
+        }
+        error = status ? std::make_error_code(std::errc::timed_out)
+                       : status.error();
+        std::this_thread::sleep_for(fifoPollInterval);
+    }
+
+    return std::unexpected(error);
+}
+
 std::expected<void, std::error_code> Target::writeFifoChunk(
     std::span<const uint8_t> chunk)
 {
     const auto deadline = std::chrono::steady_clock::now() + fifoSpaceTimeout;
-    while (std::chrono::steady_clock::now() < deadline)
+    while (true)
     {
-        const auto status = indirectFifoStatus();
-        if (!status)
+        if (const auto space = waitFifoSpace(chunk.size(), deadline); !space)
         {
-            return std::unexpected(status.error());
+            return std::unexpected(space.error());
         }
-        if (status->freeBytes() >= chunk.size())
+        /* Only a NACK guarantees that the device did not store the chunk. */
+        if (auto written = writeIndirectFifoData(chunk);
+            written || written.error() != std::errc::no_such_device_or_address)
         {
-            /* Only a NACK guarantees that the device did not store the
-             * chunk. */
-            if (auto written = writeIndirectFifoData(chunk);
-                written ||
-                written.error() != std::errc::no_such_device_or_address)
-            {
-                return written;
-            }
+            return written;
         }
         std::this_thread::sleep_for(fifoPollInterval);
     }
-
-    return failure(std::errc::timed_out);
 }
 
 std::expected<void, std::error_code> Target::waitDeviceStatus(DeviceStatus want)
@@ -483,7 +494,8 @@ std::expected<void, std::error_code> Target::pushImageFifo(
         return ctrl;
     }
 
-    const auto fifo = indirectFifoStatus();
+    const auto fifo =
+        waitFifoSpace(0, std::chrono::steady_clock::now() + fifoSpaceTimeout);
     if (!fifo)
     {
         return std::unexpected(fifo.error());

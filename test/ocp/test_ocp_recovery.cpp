@@ -562,6 +562,23 @@ TEST_F(OCPRecoveryTest, PushImageFifoWaitsForSpace)
     EXPECT_TRUE(mock.queuedResponses[cmd(Cmd::indirectFifoStatus)].empty());
 }
 
+TEST_F(OCPRecoveryTest, PushImageFifoRetriesFailedStatusReads)
+{
+    mock.staticResponses[cmd(Cmd::recoveryStatus)] = awaitingImageResponse(0);
+    mock.staticResponses[cmd(Cmd::deviceStatus)] =
+        deviceStatusResponse(DeviceStatus::recoveryPending);
+    /* An empty response is an error. */
+    const std::vector<uint8_t> badRead{0};
+    mock.queuedResponses[cmd(Cmd::indirectFifoStatus)] = {
+        badRead, emptyFifo, badRead, badRead, emptyFifo, badRead, emptyFifo,
+    };
+
+    const std::vector<uint8_t> image(256, 0x3C);
+    ASSERT_TRUE(target.pushImageFifo(0, image).has_value());
+    EXPECT_EQ(fifoChunkSizes(mock), (std::vector<size_t>{128, 128}));
+    EXPECT_TRUE(mock.queuedResponses[cmd(Cmd::indirectFifoStatus)].empty());
+}
+
 TEST_F(OCPRecoveryTest, PushImageFifoWaitsForItsImageIndex)
 {
     /* The device still awaits image 0 until it notices its activation. */

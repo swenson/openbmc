@@ -412,7 +412,13 @@ class Target
 
     [[nodiscard]] std::expected<void, std::error_code> waitWriteAck();
 
-    /* Waits until the FIFO has space for the chunk. */
+    /* Retries failed status reads. At the deadline, returns the error of the
+     * last read, or timed_out if the FIFO is still too full. */
+    [[nodiscard]] std::expected<FifoStatusInfo, std::error_code> waitFifoSpace(
+        uint64_t bytes, std::chrono::steady_clock::time_point deadline);
+
+    /* Waits until the FIFO has space for the chunk. Resends it only after a
+     * NACK. */
     [[nodiscard]] std::expected<void, std::error_code> writeFifoChunk(
         std::span<const uint8_t> chunk);
 
